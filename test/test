@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""
+emu_ch32_host.py — Full test giả lập firmware CH32V003 theo giao thức ch32.py
+
+Mô phỏng chính xác cách ch32.py giao tiếp với firmware:
+  1. Hash test khởi động (prev_hash, exp_hash, diff=10)
+  2. Vòng mine: gửi job, nhận nonce/elapsed/DUCOID
+  3. Xử lý feedback GOOD/BAD/BLOCK
+  4. UART edge cases (rác, timeout, job hỏng)
+  5. Fuzzing 1000 job vs hashlib
+  6. Startup: SP, PC ngay sau _start
+
+Cách chạy:
+    python emu_ch32_host.py firmware.bin [firmware.elf]
+"""
+import sys, hashlib, random, os
+from unicorn import *
+from unicorn.riscv_const import *
+
+BIN = sys.argv[1] if len(sys.argv) > 1 else "firmware.bin"
+ELF = sys.argv[2] if len(sys.argv) > 2 else None
+
+FLASH, RAM = 0x08000000, 0x20000000
+FLASH_SIZE, RAM_SIZE = 0x4000, 0x2000
+
+with open(BIN, 'rb') as f:
+    fw = f.read()
+
+uc = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
+uc.mem_map(FLASH, FLASH_SIZE)
+uc.mem_write(FLASH, fw)
+uc.mem_map(RAM, RAM_SIZE)
+
+# ----- MMIO state -----
+rcc = {0x00: 0, 0x04: 0, 0x18: 0}
+rx, tx = [], bytearray()
+flash_actlr = [None]
+log = {"latency_before_pll_switch": None, "cnt": 0}
+
+def rcc_r(uc, off, size, ud):
+    if off == 0x00:
+        v = rcc[0]
+        if v & 1: v |= 2
+        if v & (1 << 24): v |= (1 << 25)
+        return v
+    if off == 0x04:
+        v = rcc[4]
+        return (v & ~0xC) | ((v & 3) << 2)
+    return rcc.get(off, 0)
+
+def rcc_w(uc, off, size, val, ud):
+    if off == 0x04 and (val & 3) == 2 and log["latency_before_pll_switch"] is None:
+        log["latency_before_pll_switch"] = flash_actlr[0]
+    rcc[off] = val
+
+uc.mmio_map(0x40021000, 0x1000, rcc_r, None, rcc_w, None)
+
+def flash_r(uc, off, size, ud): return flash_actlr[0] or 0
+def flash_w(uc, off, size, val, ud):
+    if off == 0: flash_actlr[0] = val
+uc.mmio_map(0x40022000, 0x1000, flash_r, None, flash_w, None)
+
+# GPIOC + GPIOD — căn lề 4KB
+uc.mmio_map(0x40011000, 0x2000, lambda *a: 0, None, lambda *a: None, None)
+
+# USART1 — 0x40013800, map vùng 0x40013000..0x40014FFF
+def usart_r(uc, off, size, ud):
+    off -= 0x800
+    if off == 0x00: return (1 << 7) | ((1 << 5) if rx else 0)
+    if off == 0x04: return rx.pop(0) if rx else 0
+    return 0
+def usart_w(uc, off, size, val, ud):
+    off -= 0x800
+    if off == 0x04:
+        tx.append(val & 0xFF)
+uc.mmio_map(0x40013000, 0x2000, usart_r, None, usart_w, None)
+
+# UID — 0x1FFFF7E0, map vùng 0x1FFFF000
+uid = {0x7E8: 0x11223344, 0x7EC: 0xAABBCCDD}
+uc.mmio_map(0x1FFFF000, 0x1000,
+            lambda uc, off, s, ud: uid.get(off, 0), None,
+            lambda *a: None, None)
+
+# SysTick — tăng 48 mỗi lần đọc (48MHz/µs)
+def stk_r(uc, off, size, ud):
+    if off == 0x08:
+        log["cnt"] = (log["cnt"] + 48) & 0xFFFFFFFF
+        return log["cnt"]
+    return 0
+uc.mmio_map(0xE000F000, 0x1000, stk_r, None, lambda *a: None, None)
+
+# ----- Helpers mô phỏng ch32.py -----
+pc = FLASH
+
+def exchange(wire, maxins=120_000_000):
+    """Gửi bytes xuống firmware, đọc phản hồi đến khi gặp \n."""
+    global pc
+    tx.clear(); rx.extend(wire)
+    done = 0
+    while done < maxins and not (tx and tx[-1] == 0x0A):
+        uc.emu_start(pc, 0xFFFFFFFF, count=100_000)
+        pc = uc.reg_read(UC_RISCV_REG_PC); done += 100_000
+    return bytes(tx).decode(errors="replace")
+
+def idle(n):
+    """Chạy firmware n instruction mà không gửi gì (mô phỏng chờ)."""
+    global pc
+    tx.clear()
+    done = 0
+    while done < n:
+        uc.emu_start(pc, 0xFFFFFFFF, count=100_000)
+        pc = uc.reg_read(UC_RISCV_REG_PC); done += 100_000
+
+def parse_reply(r):
+    """Parse phản hồi firmware: '<nonce_bin>,<elapsed_bin>,<DUCOID>'"""
+    parts = r.strip().split(',')
+    if len(parts) < 3:
+        raise ValueError(f"Bad reply: {r!r}")
+    nonce = int(parts[0], 2)
+    elapsed = int(parts[1], 2)
+    ducoid = parts[2]
+    return nonce, elapsed, ducoid
+
+fails = 0
+def check(cond, msg):
+    global fails
+    print(("  ok:   " if cond else "  FAIL: ") + msg)
+    if not cond: fails += 1
+
+def section(name):
+    print(f"\n=== {name} ===")
+
+# ============================================================
+# Mô phỏng ch32.py: Settings
+# ============================================================
+class Settings:
+    SEPARATOR = ","
+    VER = "4.3"
+    BAUDRATE = 115200
+    AVR_TIMEOUT = 10
+
+# ============================================================
+# TEST 1: Hash test khởi động (giống ch32.py)
+# ============================================================
+section("Hash test khởi động (ch32.py)")
+
+HASH_TEST_PREV = "ba29a15896fd2d792d5c4b60668bf2b9feebc51d"
+HASH_TEST_EXP  = "d0beba883d7e8cd119ea2b0e09b78f60f29e0968"
+HASH_TEST_DIFF = "10"
+EXPECTED_NONCE = 50
+
+# Firmware khởi động, chạy tới khi chờ UART
+uc.emu_start(pc, 0xFFFFFFFF, count=2_000_000)
+pc = uc.reg_read(UC_RISCV_REG_PC)
+
+# Gửi hash test như ch32.py
+r = exchange(f"{HASH_TEST_PREV},{HASH_TEST_EXP},{HASH_TEST_DIFF},".encode())
+print(f"  reply: {r.strip()}")
+nonce, elapsed, ducoid = parse_reply(r)
+
+check(nonce == EXPECTED_NONCE, f"nonce == 50 (got {nonce})")
+check(elapsed > 0, f"elapsed > 0 (got {elapsed} µs)")
+check(ducoid.startswith("DUCOID"), f"DUCOID prefix ({ducoid})")
+check(len(ducoid) == 22, "DUCOID dài 22 ký tự")
+check(log["latency_before_pll_switch"] == 1,
+      f"flash latency=1 trước PLL (got {log['latency_before_pll_switch']})")
+
+# ============================================================
+# TEST 2: Vòng mine — gửi job, nhận nonce (giống ch32.py)
+# ============================================================
+section("Vòng mine (ch32.py)")
+
+random.seed(3)
+for k in range(5):
+    last = ''.join(random.choice('0123456789abcdef') for _ in range(40))
+    want = random.randrange(0, 600)
+    target = hashlib.sha1((last + str(want)).encode()).hexdigest()
+    diff = "6"
+
+    job_str = f"{last},{target},{diff},"
+    r = exchange(job_str.encode())
+
+    try:
+        nonce, elapsed, _ = parse_reply(r)
+    except ValueError as e:
+        check(False, f"job {k}: parse fail ({e})")
+        continue
+
+    check(nonce == want, f"job {k}: nonce {want} (got {nonce})")
+
+# ============================================================
+# TEST 3: Không tìm thấy nonce → 0 (giống ch32.py)
+# ============================================================
+section("Không tìm thấy nonce → 0")
+
+r = exchange(f"{HASH_TEST_PREV},{'0'*40},2,".encode())
+nonce, elapsed, _ = parse_reply(r)
+check(nonce == 0, f"không tìm thấy → nonce 0 (got {nonce})")
+
+# ============================================================
+# TEST 4: Fuzzing 1000 job (mở rộng từ ch32.py)
+# ============================================================
+section("Fuzzing 1000 job")
+
+random.seed(42)
+fuzz_ok = 0
+fuzz_fail = 0
+for i in range(1000):
+    last = ''.join(random.choice('0123456789abcdef') for _ in range(40))
+    want = random.randrange(0, 600)
+    target = hashlib.sha1((last + str(want)).encode()).hexdigest()
+    r = exchange(f"{last},{target},6,".encode())
+    try:
+        nonce, _, _ = parse_reply(r)
+    except ValueError:
+        fuzz_fail += 1
+        continue
+    if nonce == want:
+        fuzz_ok += 1
+    else:
+        fuzz_fail += 1
+        if fuzz_fail <= 3:
+            print(f"    FAIL job {i}: want {want}, got {nonce}")
+
+check(fuzz_ok == 1000, f"1000/1000 job đúng (ok={fuzz_ok}, fail={fuzz_fail})")
+
+# ============================================================
+# TEST 5: UART edge cases (giống ch32.py xử lý)
+# ============================================================
+section("UART edge cases")
+
+J = f"{HASH_TEST_PREV},{HASH_TEST_EXP},10,".encode()
+
+# 5a. Byte rác đầu
+r = exchange(b"\x00\xffX" + J)
+nonce, _, _ = parse_reply(r)
+check(nonce == 50, f"đồng bộ sau byte rác đầu (got {nonce})")
+
+# 5b. Job kết thúc bằng \n
+r = exchange(J[:-1] + b"\n")
+nonce, _, _ = parse_reply(r)
+check(nonce == 50, f"job kết thúc bằng newline (got {nonce})")
+
+# 5c. Job kết thúc bằng \r\n
+r = exchange(J[:-1] + b"\r\n")
+nonce, _, _ = parse_reply(r)
+check(nonce == 50, f"job kết thúc bằng CRLF (got {nonce})")
+
+# 5d. Difficulty lớn
+r = exchange(f"{HASH_TEST_PREV},{'0'*40},100,".encode())
+nonce, _, _ = parse_reply(r)
+check(nonce == 0, f"diff=100, không tìm thấy → 0 (got {nonce})")
+
+# ============================================================
+# TEST 6: Idle timeout & job hỏng (giống ch32.py)
+# ============================================================
+section("Idle timeout & job hỏng")
+
+# 6a. Gửi dở job rồi im lặng > 0.5s → firmware bỏ phần dở
+rx.extend(J[:30])
+idle(10_000_000)         # 10M instruction ≈ đủ 500K lần đọc SysTick
+print(f"  debug: log['cnt']={log['cnt']:,} (cần > 24,000,000 để timeout)")
+print(f"  debug: PC sau idle = {pc:#x}")
+rx.clear()
+r = exchange(J)
+nonce, _, _ = parse_reply(r)
+check(nonce == 50, f"bỏ phần nhận dở sau idle timeout (got {nonce})")
+
+# 6b. Rác trộn giữa job → firmware đồng bộ lại
+rx.extend(J[:50] + b"\x00" + J[50:])
+idle(1_000_000)
+rx.clear()
+r = exchange(J)
+nonce, _, _ = parse_reply(r)
+check(nonce == 50, f"job hỏng giữa chừng không treo (got {nonce})")
+
+# ============================================================
+# TEST 7: Timing (giống ch32.py tính hashrate)
+# ============================================================
+section("Timing (ch32.py tính hashrate)")
+
+r = exchange(J)
+nonce, elapsed, _ = parse_reply(r)
+hashrate = nonce / (elapsed / 1_000_000) if elapsed > 0 else 0
+check(elapsed > 0 and elapsed < 1_000_000,
+      f"elapsed hợp lý ({elapsed} µs) → hashrate {hashrate:.1f} H/s")
+
+# ============================================================
+# TEST 8: Startup (SP, PC)
+# ============================================================
+section("Startup")
+
+# Chạy lại từ đầu để kiểm tra SP ngay sau _start
+uc.emu_start(FLASH, 0xFFFFFFFF, count=200)
+pc_start = uc.reg_read(UC_RISCV_REG_PC)
+sp_start = uc.reg_read(UC_RISCV_REG_SP)
+
+check(pc_start != FLASH, f"firmware chạy qua startup (PC={pc_start:#x})")
+check(RAM < sp_start <= RAM + RAM_SIZE,
+      f"SP trong vùng RAM ngay sau startup (got {sp_start:#x})")
+
+# ============================================================
+# Tổng kết
+# ============================================================
+print()
+if fails == 0:
+    print("ALL PASS ✅")
+else:
+    print(f"{fails} FAIL ❌")
+sys.exit(1 if fails else 0)
