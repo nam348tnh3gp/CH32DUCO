@@ -80,6 +80,7 @@ static void SysTick_Init(void) {
 }
 
 #define TICKS_PER_US   48u
+#define IDLE_TICKS        (500u * 1000u * TICKS_PER_US)   // 0.5 s
 #define JOB_TIMEOUT_TICKS (8000u * 1000u * TICKS_PER_US)   // 8 s, < 2^32
 
 #define DUCO_TIMEOUT_START()   uint32_t duco_t0 = STK_CNT
@@ -92,11 +93,6 @@ static void uart_send(char c) {
     USART1_DATAR = (uint32_t)c;
 }
 
-static char uart_recv(void) {
-    while (!(USART1_STATR & (1u << 5)));
-    return (char)(USART1_DATAR & 0xFF);
-}
-
 static void uart_send_binary(uint32_t val) {
     char b[33];
     uint8_t n = duco_binary_str(val, b);
@@ -105,6 +101,10 @@ static void uart_send_binary(uint32_t val) {
 
 static void uart_flush(void) {
     while (USART1_STATR & (1u << 5)) (void)USART1_DATAR;
+}
+
+static int is_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
 // DUCOID
@@ -137,23 +137,40 @@ int main(void) {
     char lastHash[41], newHash[41];
     uint32_t target[5], difficulty, foundNonce, elapsed_us;
 
+    /* Nhận job "<40 hex>,<40 hex>,<diff>," bằng máy trạng thái có đồng bộ lại:
+     *  - byte rác (adapter USB-UART hay nhả rác khi mở cổng) hoặc sai định dạng -> bỏ, tìm lại đầu job
+     *  - nhận dở mà im lặng quá 0.5 s -> bỏ phần dở
+     * Bản cũ đọc mù đúng 40+1+40+1 byte nên lệch khung 1 byte là không bao giờ trả lời nữa. */
     while (1) {
-        while (!(USART1_STATR & (1u<<5)));
-        for (int i=0; i<40; i++) lastHash[i] = uart_recv();
-        lastHash[40] = '\0';
-        if (uart_recv() != ',') { uart_flush(); continue; }
-
-        for (int i=0; i<40; i++) newHash[i] = uart_recv();
-        newHash[40] = '\0';
-        if (uart_recv() != ',') { uart_flush(); continue; }
-
+        uint8_t stage = 0, idx = 0, ndig = 0;
+        uint32_t t_last = STK_CNT;
         difficulty = 0;
-        char c;
-        while (1) {
-            c = uart_recv();
-            if (c == ',' || c == '\n' || c == '\r') break;
-            if (c >= '0' && c <= '9') difficulty = difficulty*10 + (uint32_t)(c-'0');
-            else { uart_flush(); difficulty=0; break; }
+
+        for (;;) {
+            if (!(USART1_STATR & (1u << 5))) {
+                if ((stage || idx) && (uint32_t)(STK_CNT - t_last) > IDLE_TICKS) { stage = 0; idx = 0; ndig = 0; difficulty = 0; }
+                continue;
+            }
+            char c = (char)(USART1_DATAR & 0xFF);
+            t_last = STK_CNT;
+
+            int retry = 1;
+            for (;;) {
+                int ok = 0;
+                if (stage == 0 || stage == 1) {
+                    char *dst = stage == 0 ? lastHash : newHash;
+                    if (is_hex(c) && idx < 40) { dst[idx++] = c; ok = 1; }
+                    else if (c == ',' && idx == 40) { dst[40] = '\0'; stage++; idx = 0; ndig = 0; difficulty = 0; ok = 1; }
+                } else {
+                    if (c >= '0' && c <= '9' && ndig < 8) { difficulty = difficulty * 10 + (uint32_t)(c - '0'); ndig++; ok = 1; }
+                    else if ((c == ',' || c == '\n' || c == '\r') && ndig > 0) { stage = 3; ok = 1; }
+                }
+                if (ok) break;
+                stage = 0; idx = 0; ndig = 0; difficulty = 0;       /* bỏ, đồng bộ lại */
+                if (!retry) break;
+                retry = 0;                                           /* thử xem c có phải đầu job mới không */
+            }
+            if (stage == 3) break;
         }
         if (difficulty == 0) continue;
         uart_flush();  // drain all remaining
