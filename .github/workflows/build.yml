@@ -64,6 +64,31 @@ jobs:
             exit 1
           fi
 
+      - name: Host smoke test (DUCO-S1A core vs hashlib)
+        run: |
+          gcc -O1 -Wall -Wextra -Werror -o host_test test/host_test.c
+          ./host_test
+          python3 test/smoke_test.py ./host_test
+
+      - name: Firmware smoke checks
+        run: |
+          riscv-none-elf-size firmware.elf
+          # fits in flash/RAM (linker already errors on overflow); keep headroom for stack
+          ram=$(riscv-none-elf-size firmware.elf | awk 'NR==2{print $2+$3}')
+          [ "$ram" -le 1024 ] || { echo "static RAM too large: $ram B"; exit 1; }
+          # entry point must be at flash base
+          riscv-none-elf-nm firmware.elf | grep -w "_start" | grep -q "^08000000" \
+            || { echo "_start is not at 0x08000000"; exit 1; }
+          # no leftover Cortex-M SysTick address / broken handler
+          if grep -n "0xE000E010" main.c; then echo "Cortex-M SysTick address in main.c"; exit 1; fi
+          if riscv-none-elf-nm firmware.elf | grep -w "SysTick_Handler"; then
+            echo "unexpected SysTick_Handler in firmware"; exit 1
+          fi
+          # memcpy must not call itself (loop-distribution recursion)
+          if riscv-none-elf-objdump -d firmware.elf | awk '/<memcpy>:/{f=1;next} /^$/{f=0} f' | grep -q "<memcpy>"; then
+            echo "memcpy calls itself"; exit 1
+          fi
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
