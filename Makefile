@@ -17,7 +17,7 @@ DEFINES    := -DCH32V003
 INCLUDES   := -I.
 
 CFLAGS     := $(ARCH_FLAGS) $(OPT_FLAGS) $(DBG_FLAGS) $(DEFINES) $(INCLUDES) \
-              -ffreestanding -fno-builtin
+              -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns
 
 LDFLAGS    := -T ch32v003.ld -nostartfiles -nodefaultlibs -nostdlib \
               -Wl,--gc-sections -Wl,--print-memory-usage -lgcc

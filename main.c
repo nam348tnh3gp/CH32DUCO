@@ -3,7 +3,7 @@
  * - Binary nonce + fast decimal conversion (no division)
  * - SHA1 with 16-word circular buffer
  * - HEX lookup table
- * - Reliable micros() (race-free)
+ * - Free-running SysTick counter for timing (no interrupts)
  * - Job timeout 8s
  * - Full UART drain
  */
@@ -29,17 +29,18 @@
 #define ESIG_UNIID2     (*(volatile uint32_t *)(ESIG_BASE + 0x0C))
 #define ESIG_UNIID1     (*(volatile uint32_t *)(ESIG_BASE + 0x08))
 
-#define STK_BASE        0xE000E010u
-#define STK_CTRL        (*(volatile uint32_t *)(STK_BASE + 0x00))
-#define STK_LOAD        (*(volatile uint32_t *)(STK_BASE + 0x04))
-#define STK_VAL         (*(volatile uint32_t *)(STK_BASE + 0x08))
+// CH32V003 SysTick: 32-bit free-running UP counter (not Cortex-M layout)
+#define STK_BASE        0xE000F000u
+#define STK_CTLR        (*(volatile uint32_t *)(STK_BASE + 0x00))
+#define STK_CNT         (*(volatile uint32_t *)(STK_BASE + 0x08))
+
+#define FLASH_ACTLR     (*(volatile uint32_t *)0x40022000u)
 
 #define SHA1_HASH_LEN   20
 #define ROTL32(b, w)    (((w) << (b)) | ((w) >> (32 - (b))))
 
 // Globals
 static char ducoid[23];
-volatile uint32_t tick_ms = 0;   // <<< ĐỔI TÊN THÀNH tick_ms
 
 // HEX LUT
 static const uint8_t hex_lut[256] = {
@@ -57,16 +58,16 @@ void *memcpy(void *dest, const void *src, unsigned int n) {
     return dest;
 }
 
-// System init
+// System init: HSI 24 MHz -> PLL x2 = 48 MHz (flash needs 1 wait state)
 static void SystemClock_Init(void) {
-    RCC_CTLR |= (1u << 0); while (!(RCC_CTLR & (1u << 1)));
-    RCC_CFGR0 &= ~(0x0Fu << 18);
-    RCC_CFGR0 |=  (0x4u << 18);                 // PLLMUL = x12 (48 MHz)
-    RCC_CTLR |= (1u << 24); while (!(RCC_CTLR & (1u << 25)));
+    RCC_CTLR |= (1u << 0); while (!(RCC_CTLR & (1u << 1)));   // HSI on
+    FLASH_ACTLR = 0x01u;                                       // LATENCY = 1
+    RCC_CFGR0 &= ~(1u << 16);                                  // PLLSRC = HSI
+    RCC_CTLR |= (1u << 24); while (!(RCC_CTLR & (1u << 25))); // PLL on
+    RCC_CFGR0 &= ~(0x0Fu << 4);                                // HPRE = /1
     RCC_CFGR0 &= ~(3u << 0);
-    RCC_CFGR0 |=  (2u << 0);
+    RCC_CFGR0 |=  (2u << 0);                                   // SW = PLL
     while ((RCC_CFGR0 & (3u << 2)) != (2u << 2));
-    RCC_CFGR0 &= ~(0x0Fu << 4);
 }
 
 static void USART1_Init(uint32_t baud) {
@@ -81,37 +82,12 @@ static void USART1_Init(uint32_t baud) {
     USART1_CTLR1 |= (1u << 13) | (1u << 3) | (1u << 2);
 }
 
-// SysTick with 1ms interrupt
-// <<< XÓA 2 DÒNG SysTick_Handler Ở ĐÂY, STARTUP SẼ LO
-
 static void SysTick_Init(void) {
-    STK_LOAD = 48000u - 1u;
-    STK_VAL  = 0;
-    STK_CTRL = (1u << 2) | (1u << 1) | (1u << 0);
+    STK_CTLR = (1u << 2) | (1u << 0);   // STCLK = HCLK (48 MHz), STE = enable, no IRQ
 }
 
-// Đọc an toàn chống torn read
-static uint32_t millis(void) {
-    uint32_t ms1 = tick_ms;
-    uint32_t ms2 = tick_ms;
-    if (ms1 == ms2) return ms1;
-    return tick_ms;
-}
-
-static uint32_t micros(void) {
-    uint32_t val1 = STK_VAL;
-    uint32_t ms   = tick_ms;
-    uint32_t val2 = STK_VAL;
-
-    if (val2 > val1) {
-        // không có wrap
-    } else {
-        ms   = tick_ms;      // wrap đã xảy ra, đọc lại
-        val2 = STK_VAL;
-    }
-    uint32_t ticks = STK_LOAD - val2;
-    return ms * 1000u + ticks / 48u;
-}
+#define TICKS_PER_US   48u
+#define JOB_TIMEOUT_TICKS (8000u * 1000u * TICKS_PER_US)   // 8 s, < 2^32
 
 // UART
 static void uart_send(char c) {
@@ -243,10 +219,10 @@ static void ducos1a_hash(const char *prevHash, uint32_t nonce, uint32_t output[5
 // Mine loop with timeout
 static int ducos1a_mine(const char *prevHash, const uint32_t target[5],
                          uint32_t maxNonce, uint32_t *foundNonce) {
-    uint32_t t_start = millis();
+    uint32_t t_start = STK_CNT;
     for (uint32_t n=0; n<maxNonce; n++) {
         if ((n & 0x3FF) == 0) {
-            if (millis() - t_start > 8000) return 0;
+            if ((uint32_t)(STK_CNT - t_start) > JOB_TIMEOUT_TICKS) return 0;
         }
         uint32_t hash[5];
         ducos1a_hash(prevHash, n, hash);
@@ -294,12 +270,13 @@ int main(void) {
         hex_to_words(newHash, target);
         uint32_t maxNonce = difficulty * 100u + 1u;
 
-        uint32_t t1 = micros();
+        uint32_t t1 = STK_CNT;
         int found = ducos1a_mine(lastHash, target, maxNonce, &foundNonce);
-        uint32_t t2 = micros();
-        elapsed_us = (t2 >= t1) ? (t2 - t1) : 0;
+        uint32_t t2 = STK_CNT;
+        elapsed_us = (uint32_t)(t2 - t1) / TICKS_PER_US;
+        if (elapsed_us == 0) elapsed_us = 1;   // host divides by this
 
-        uart_send_binary(found ? foundNonce : maxNonce);
+        uart_send_binary(found ? foundNonce : 0u);   // official firmware returns 0 when not found
         uart_send(',');
         uart_send_binary(elapsed_us);
         uart_send(',');
